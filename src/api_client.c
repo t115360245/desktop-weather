@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <curl/curl.h>
 
@@ -140,4 +141,90 @@ int api_fetch_city_coords(const char *city, double *lat, double *lon) {
     free(body);
 
     return rc;
+}
+
+/* Formats the current local time as "YYYY-MM-DD HH:MM:SS". */
+static void fill_current_timestamp(char *buf, size_t buf_size) {
+    time_t now = time(NULL);
+    struct tm local_tm;
+
+    if (buf == NULL || buf_size == 0) {
+        return;
+    }
+
+#if defined(_WIN32)
+    if (localtime_s(&local_tm, &now) != 0) {
+        buf[0] = '\0';
+        return;
+    }
+#else
+    if (localtime_r(&now, &local_tm) == NULL) {
+        buf[0] = '\0';
+        return;
+    }
+#endif
+
+    if (strftime(buf, buf_size, "%Y-%m-%d %H:%M:%S", &local_tm) == 0) {
+        buf[0] = '\0';
+    }
+}
+
+int api_fetch_weather(const char *city, WeatherData *out_data) {
+    double lat = 0.0;
+    double lon = 0.0;
+    char url[API_URL_BUFFER_SIZE];
+    int written = 0;
+    char *body = NULL;
+    long http_code = 0;
+    WeatherData parsed;
+
+    if (city == NULL || city[0] == '\0' || out_data == NULL) {
+        return -1;
+    }
+
+    if (api_fetch_city_coords(city, &lat, &lon) != 0) {
+        return -1;
+    }
+
+    written = snprintf(
+        url,
+        sizeof(url),
+        "https://api.open-meteo.com/v1/forecast"
+        "?latitude=%.6f&longitude=%.6f"
+        "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min"
+        "&forecast_days=3&timezone=auto",
+        lat,
+        lon
+    );
+    if (written < 0 || (size_t)written >= sizeof(url)) {
+        return -1;
+    }
+
+    if (api_http_get(url, &body, &http_code) != 0) {
+        return -1;
+    }
+
+    if (http_code != 200 || body == NULL || body[0] == '\0') {
+        free(body);
+        return -1;
+    }
+
+    memset(&parsed, 0, sizeof(parsed));
+    if (parse_forecast_json(body, &parsed) != 0) {
+        free(body);
+        return -1;
+    }
+    free(body);
+
+    snprintf(parsed.city, sizeof(parsed.city), "%s", city);
+    parsed.latitude = lat;
+    parsed.longitude = lon;
+    if (parsed.updated_at[0] == '\0') {
+        fill_current_timestamp(parsed.updated_at, sizeof(parsed.updated_at));
+    }
+    parsed.is_offline_cache = 0;
+
+    *out_data = parsed;
+    return 0;
 }
