@@ -169,6 +169,8 @@ static void refresh_all_weather(HWND hwnd) {
                 g_ranking_count = 0;
                 if (storage_load_cache(g_cache_path, &g_weather) == 0) {
                     g_has_weather = 1;
+                } else if (g_has_weather) {
+                    g_weather.is_offline_cache = 1;
                 }
                 InvalidateRect(hwnd, NULL, FALSE);
                 return;
@@ -451,40 +453,23 @@ static void handle_menu_command(HWND hwnd, UINT cmd_id) {
     }
 }
 
-/* Render the active view via ui_widget with offscreen double buffering. */
+/* Delegate painting directly to ui_widget (which handles GDI double buffering). */
 static void paint_widget(HWND hwnd, HDC hdc) {
     RECT rc;
-    int width;
-    int height;
-    HDC mem_dc;
-    HBITMAP mem_bmp;
-    HBITMAP old_bmp;
 
     if (!GetClientRect(hwnd, &rc)) {
         return;
     }
 
-    width = rc.right - rc.left;
-    height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0) {
+    if (rc.right - rc.left <= 0 || rc.bottom - rc.top <= 0) {
         return;
     }
 
-    mem_dc = CreateCompatibleDC(hdc);
-    mem_bmp = CreateCompatibleBitmap(hdc, width, height);
-    old_bmp = (HBITMAP)SelectObject(mem_dc, mem_bmp);
-
     if (g_config.view_mode == 1) {
-        ui_render_city_ranking(mem_dc, &rc, g_city_list, g_ranking_count, &g_config);
+        ui_render_city_ranking(hdc, &rc, g_city_list, g_ranking_count, &g_config);
     } else {
-        ui_render_weather_widget(mem_dc, &rc, g_has_weather ? &g_weather : NULL, &g_config);
+        ui_render_weather_widget(hdc, &rc, g_has_weather ? &g_weather : NULL, &g_config);
     }
-
-    BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
-
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(mem_bmp);
-    DeleteDC(mem_dc);
 }
 
 /* Main window procedure for the desktop weather widget. */
