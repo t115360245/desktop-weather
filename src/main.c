@@ -1,32 +1,50 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+
 #include "weather_types.h"
+#include "api_client.h"
+#include "json_parser.h"
+#include "weather_stats.h"
+#include "storage_io.h"
+#include "ui_widget.h"
 
-#define WIDGET_CLASS_NAME    L"DesktopWeatherWidgetClass"
-#define WIDGET_WINDOW_TITLE  L"Desktop Weather Widget"
-#define WIDGET_WIDTH         320
-#define WIDGET_HEIGHT        260
-#define WIDGET_CORNER_RADIUS 24
-#define WIDGET_ALPHA         230
-#define REFRESH_TIMER_ID     1
-#define REFRESH_INTERVAL_MS  (10 * 60 * 1000)
+#define WIDGET_CLASS_NAME        L"DesktopWeatherWidgetClass"
+#define WIDGET_WINDOW_TITLE      L"Desktop Weather Widget"
+#define WIDGET_WIDTH             400
+#define WIDGET_HEIGHT            330
+#define WIDGET_CORNER_RADIUS     24
+#define WIDGET_ALPHA             235
 
-#define MAX_FAVORITE_CITIES  16
-#define IDM_CITY_BASE        1000
-#define IDM_VIEW_SINGLE      2001
-#define IDM_VIEW_RANK_ASC    2002
-#define IDM_VIEW_RANK_DESC   2003
-#define IDM_TOGGLE_UNIT      2004
-#define IDM_TOGGLE_TOPMOST   2005
-#define IDM_REFRESH_NOW      2006
-#define IDM_EXIT             2007
+#define REFRESH_TIMER_ID         1
+#define REFRESH_INTERVAL_MS      (10 * 60 * 1000)
+#define WM_APP_INITIAL_REFRESH   (WM_APP + 1)
+
+#define MAX_FAVORITE_CITIES      16
+#define IDM_CITY_BASE            1000
+#define IDM_VIEW_SINGLE          2001
+#define IDM_VIEW_RANK_ASC        2002
+#define IDM_VIEW_RANK_DESC       2003
+#define IDM_TOGGLE_UNIT          2004
+#define IDM_TOGGLE_TOPMOST       2005
+#define IDM_REFRESH_NOW          2006
+#define IDM_EXIT                 2007
 
 static WeatherData g_weather;
+static int g_has_weather = 0;
+
 static WeatherData g_city_list[MAX_FAVORITE_CITIES];
+static int g_ranking_count = 0;
+
 static char g_favorite_cities[MAX_FAVORITE_CITIES][64];
 static int g_favorite_count = 0;
+
 static WidgetConfig g_config;
+
+static char g_data_dir[MAX_PATH] = "data";
+static char g_favorites_path[MAX_PATH] = "data\\favorites.txt";
+static char g_config_path[MAX_PATH] = "data\\config.txt";
+static char g_cache_path[MAX_PATH] = "data\\cache.txt";
 
 /* Convert a UTF-8 C string into a wide UTF-16 buffer for Win32 Unicode APIs. */
 static void utf8_to_wide(const char *src, wchar_t *dst, int dst_count) {
@@ -41,83 +59,59 @@ static void utf8_to_wide(const char *src, wchar_t *dst, int dst_count) {
     dst[dst_count - 1] = L'\0';
 }
 
-/* Format current local time into WeatherData.updated_at. */
-static void update_timestamp_now(WeatherData *data) {
-    SYSTEMTIME st;
+/* Check whether a file path exists on disk. */
+static int file_exists_a(const char *path) {
+    DWORD attrs = GetFileAttributesA(path);
+    return (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY));
+}
 
-    if (!data) {
-        return;
+/* Locate the project data directory from CWD or relative to the executable. */
+static void init_data_paths(void) {
+    char exe_path[MAX_PATH];
+    char candidate_dir[MAX_PATH];
+    char candidate_fav[MAX_PATH];
+    const char *rel_dirs[3] = { "data", "..\\data", "..\\..\\data" };
+    int i;
+
+    if (file_exists_a("data\\favorites.txt")) {
+        snprintf(g_data_dir, sizeof(g_data_dir), "data");
+    } else if (GetModuleFileNameA(NULL, exe_path, MAX_PATH) > 0) {
+        char *slash = strrchr(exe_path, '\\');
+        if (slash != NULL) {
+            *slash = '\0';
+        }
+
+        snprintf(g_data_dir, sizeof(g_data_dir), "%s\\data", exe_path);
+        for (i = 0; i < 3; ++i) {
+            snprintf(candidate_dir, sizeof(candidate_dir), "%s\\%s", exe_path, rel_dirs[i]);
+            snprintf(candidate_fav, sizeof(candidate_fav), "%s\\favorites.txt", candidate_dir);
+            if (file_exists_a(candidate_fav)) {
+                snprintf(g_data_dir, sizeof(g_data_dir), "%s", candidate_dir);
+                break;
+            }
+        }
     }
 
-    GetLocalTime(&st);
-    snprintf(
-        data->updated_at,
-        sizeof(data->updated_at),
-        "%04u-%02u-%02u %02u:%02u:%02u",
-        (unsigned)st.wYear,
-        (unsigned)st.wMonth,
-        (unsigned)st.wDay,
-        (unsigned)st.wHour,
-        (unsigned)st.wMinute,
-        (unsigned)st.wSecond
-    );
+    snprintf(g_favorites_path, sizeof(g_favorites_path), "%s\\favorites.txt", g_data_dir);
+    snprintf(g_config_path, sizeof(g_config_path), "%s\\config.txt", g_data_dir);
+    snprintf(g_cache_path, sizeof(g_cache_path), "%s\\cache.txt", g_data_dir);
 }
 
-/* Convert Celsius to Fahrenheit when Fahrenheit display mode is enabled. */
-static double format_temp_value(double celsius) {
-    if (g_config.use_fahrenheit) {
-        return celsius * 9.0 / 5.0 + 32.0;
-    }
-    return celsius;
+/* Ensure the data directory exists before writing config or cache files. */
+static void ensure_data_dir_exists(void) {
+    CreateDirectoryA(g_data_dir, NULL);
 }
 
-/* Return the active temperature unit suffix. */
-static const wchar_t *get_temp_unit_label(void) {
-    return g_config.use_fahrenheit ? L"\u00B0F" : L"\u00B0C";
+/* Save current widget configuration to disk. */
+static void save_widget_config(void) {
+    ensure_data_dir_exists();
+    storage_save_config(g_config_path, &g_config);
 }
 
-/* Helper to fill a single mock city WeatherData record. */
-static void fill_mock_city(
-    WeatherData *dst,
-    const char *city,
-    double lat,
-    double lon,
-    double temp,
-    double apparent,
-    int humidity,
-    double wind,
-    int code
-) {
-    memset(dst, 0, sizeof(*dst));
-    strncpy(dst->city, city, sizeof(dst->city) - 1);
-    dst->latitude = lat;
-    dst->longitude = lon;
-    dst->temperature = temp;
-    dst->apparent_temp = apparent;
-    dst->humidity = humidity;
-    dst->wind_speed = wind;
-    dst->weather_code = code;
-    dst->is_offline_cache = 0;
-    update_timestamp_now(dst);
+/* Load saved configuration and favorite cities, falling back to safe defaults. */
+static void load_initial_state(void) {
+    int loaded_favorites;
 
-    strncpy(dst->forecast[0].date, "12/24", sizeof(dst->forecast[0].date) - 1);
-    dst->forecast[0].temp_max = temp + 2.0;
-    dst->forecast[0].temp_min = temp - 4.5;
-    dst->forecast[0].weather_code = code;
-
-    strncpy(dst->forecast[1].date, "12/25", sizeof(dst->forecast[1].date) - 1);
-    dst->forecast[1].temp_max = temp + 0.5;
-    dst->forecast[1].temp_min = temp - 5.5;
-    dst->forecast[1].weather_code = 61;
-
-    strncpy(dst->forecast[2].date, "12/26", sizeof(dst->forecast[2].date) - 1);
-    dst->forecast[2].temp_max = temp + 1.5;
-    dst->forecast[2].temp_min = temp - 4.0;
-    dst->forecast[2].weather_code = 1;
-}
-
-/* Populate temporary mock weather, favorites, and config data for Phase 2. */
-static void init_mock_data(void) {
     memset(&g_config, 0, sizeof(g_config));
     g_config.pos_x = 120;
     g_config.pos_y = 120;
@@ -125,33 +119,137 @@ static void init_mock_data(void) {
     g_config.always_on_top = 0;
     g_config.view_mode = 0;
     g_config.sort_ascending = 0;
-    strncpy(g_config.current_city, "Taipei", sizeof(g_config.current_city) - 1);
+    snprintf(g_config.current_city, sizeof(g_config.current_city), "Taipei");
 
-    g_favorite_count = 4;
-    strncpy(g_favorite_cities[0], "Taipei", sizeof(g_favorite_cities[0]) - 1);
-    strncpy(g_favorite_cities[1], "Tokyo", sizeof(g_favorite_cities[1]) - 1);
-    strncpy(g_favorite_cities[2], "New York", sizeof(g_favorite_cities[2]) - 1);
-    strncpy(g_favorite_cities[3], "London", sizeof(g_favorite_cities[3]) - 1);
+    storage_load_config(g_config_path, &g_config);
 
-    fill_mock_city(&g_city_list[0], "Taipei",   25.0330,  121.5654, 24.5, 25.8, 68, 12.4, 2);
-    fill_mock_city(&g_city_list[1], "Tokyo",    35.6762,  139.6503, 14.2, 13.0, 52, 15.1, 1);
-    fill_mock_city(&g_city_list[2], "New York", 40.7128,  -74.0060,  6.8,  4.2, 60, 18.6, 3);
-    fill_mock_city(&g_city_list[3], "London",   51.5074,   -0.1278, 10.5,  8.9, 78, 16.0, 61);
+    /* Guard against completely off-screen saved positions. */
+    if (g_config.pos_x < GetSystemMetrics(SM_XVIRTUALSCREEN) - WIDGET_WIDTH + 40 ||
+        g_config.pos_y < GetSystemMetrics(SM_YVIRTUALSCREEN) - WIDGET_HEIGHT + 40) {
+        g_config.pos_x = 120;
+        g_config.pos_y = 120;
+    }
 
-    g_weather = g_city_list[0];
+    loaded_favorites = storage_load_favorites(
+        g_favorites_path,
+        g_favorite_cities,
+        MAX_FAVORITE_CITIES
+    );
+    if (loaded_favorites > 0) {
+        g_favorite_count = loaded_favorites;
+    } else {
+        g_favorite_count = 1;
+        snprintf(g_favorite_cities[0], sizeof(g_favorite_cities[0]), "Taipei");
+    }
+
+    if (g_config.current_city[0] == '\0') {
+        snprintf(g_config.current_city, sizeof(g_config.current_city), "%s", g_favorite_cities[0]);
+    }
+
+    memset(&g_weather, 0, sizeof(g_weather));
+    g_has_weather = (storage_load_cache(g_cache_path, &g_weather) == 0);
 }
 
-/* Refresh weather data (mock timestamp refresh in Phase 2) and redraw widget. */
-static void refresh_weather_data(HWND hwnd) {
+/*
+ * Fetch weather for all favorite cities to build the ranking list and update
+ * the active city. If the first request fails (e.g. offline), stop subsequent
+ * requests immediately, clear the ranking count to 0, and load offline cache.
+ */
+static void refresh_all_weather(HWND hwnd) {
     int i;
+    int found_current = 0;
+    WeatherData fetched;
+
+    g_ranking_count = 0;
 
     for (i = 0; i < g_favorite_count; ++i) {
-        update_timestamp_now(&g_city_list[i]);
-        if (strcmp(g_city_list[i].city, g_config.current_city) == 0) {
-            g_weather = g_city_list[i];
+        memset(&fetched, 0, sizeof(fetched));
+        if (api_fetch_weather(g_favorite_cities[i], &fetched) != 0) {
+            if (i == 0) {
+                g_ranking_count = 0;
+                if (storage_load_cache(g_cache_path, &g_weather) == 0) {
+                    g_has_weather = 1;
+                }
+                InvalidateRect(hwnd, NULL, FALSE);
+                return;
+            }
+            continue;
+        }
+
+        g_city_list[g_ranking_count++] = fetched;
+        if (strcmp(fetched.city, g_config.current_city) == 0) {
+            g_weather = fetched;
+            g_has_weather = 1;
+            found_current = 1;
         }
     }
-    update_timestamp_now(&g_weather);
+
+    if (g_ranking_count > 0) {
+        stats_sort_by_temp(g_city_list, g_ranking_count, g_config.sort_ascending);
+    }
+
+    if (!found_current) {
+        memset(&fetched, 0, sizeof(fetched));
+        if (g_config.current_city[0] != '\0' &&
+            api_fetch_weather(g_config.current_city, &fetched) == 0) {
+            g_weather = fetched;
+            g_has_weather = 1;
+            found_current = 1;
+        } else if (g_ranking_count > 0) {
+            g_weather = g_city_list[0];
+            g_has_weather = 1;
+            found_current = 1;
+        } else if (storage_load_cache(g_cache_path, &g_weather) == 0) {
+            g_has_weather = 1;
+        }
+    }
+
+    if (found_current && g_has_weather && g_weather.is_offline_cache == 0) {
+        ensure_data_dir_exists();
+        storage_save_cache(g_cache_path, &g_weather);
+    }
+
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Switch active city using cached ranking entry if available, or fetch live. */
+static void select_active_city(HWND hwnd, const char *city_name) {
+    int i;
+    WeatherData fetched;
+
+    if (!city_name || city_name[0] == '\0') {
+        return;
+    }
+
+    snprintf(g_config.current_city, sizeof(g_config.current_city), "%s", city_name);
+    g_config.view_mode = 0;
+
+    for (i = 0; i < g_ranking_count; ++i) {
+        if (strcmp(g_city_list[i].city, city_name) == 0) {
+            g_weather = g_city_list[i];
+            g_has_weather = 1;
+            ensure_data_dir_exists();
+            storage_save_cache(g_cache_path, &g_weather);
+            save_widget_config();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return;
+        }
+    }
+
+    memset(&fetched, 0, sizeof(fetched));
+    if (api_fetch_weather(city_name, &fetched) == 0) {
+        g_weather = fetched;
+        g_has_weather = 1;
+        ensure_data_dir_exists();
+        storage_save_cache(g_cache_path, &g_weather);
+    } else {
+        g_ranking_count = 0;
+        if (storage_load_cache(g_cache_path, &g_weather) == 0) {
+            g_has_weather = 1;
+        }
+    }
+
+    save_widget_config();
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -212,25 +310,6 @@ static void apply_rounded_region(HWND hwnd) {
         if (SetWindowRgn(hwnd, rgn, TRUE) == 0) {
             /* Ownership transfers to the system only when SetWindowRgn succeeds. */
             DeleteObject(rgn);
-        }
-    }
-}
-
-/* Simple temporary sort helper for Phase 2 mock ranking preview. */
-static void sort_mock_ranking(WeatherData *list, int count, int ascending) {
-    int i;
-    int j;
-
-    for (i = 0; i < count - 1; ++i) {
-        for (j = 0; j < count - 1 - i; ++j) {
-            int should_swap = ascending
-                ? (list[j].temperature > list[j + 1].temperature)
-                : (list[j].temperature < list[j + 1].temperature);
-            if (should_swap) {
-                WeatherData tmp = list[j];
-                list[j] = list[j + 1];
-                list[j + 1] = tmp;
-            }
         }
     }
 }
@@ -315,45 +394,52 @@ static void show_context_menu(HWND hwnd) {
 static void handle_menu_command(HWND hwnd, UINT cmd_id) {
     if (cmd_id >= IDM_CITY_BASE && cmd_id < (UINT)(IDM_CITY_BASE + g_favorite_count)) {
         int idx = (int)(cmd_id - IDM_CITY_BASE);
-        strncpy(g_config.current_city, g_favorite_cities[idx], sizeof(g_config.current_city) - 1);
-        g_config.current_city[sizeof(g_config.current_city) - 1] = '\0';
-        g_config.view_mode = 0;
-        g_weather = g_city_list[idx];
-        refresh_weather_data(hwnd);
+        select_active_city(hwnd, g_favorite_cities[idx]);
         return;
     }
 
     switch (cmd_id) {
     case IDM_VIEW_SINGLE:
         g_config.view_mode = 0;
+        save_widget_config();
         InvalidateRect(hwnd, NULL, FALSE);
         break;
 
     case IDM_VIEW_RANK_ASC:
         g_config.view_mode = 1;
         g_config.sort_ascending = 1;
+        if (g_ranking_count > 0) {
+            stats_sort_by_temp(g_city_list, g_ranking_count, g_config.sort_ascending);
+        }
+        save_widget_config();
         InvalidateRect(hwnd, NULL, FALSE);
         break;
 
     case IDM_VIEW_RANK_DESC:
         g_config.view_mode = 1;
         g_config.sort_ascending = 0;
+        if (g_ranking_count > 0) {
+            stats_sort_by_temp(g_city_list, g_ranking_count, g_config.sort_ascending);
+        }
+        save_widget_config();
         InvalidateRect(hwnd, NULL, FALSE);
         break;
 
     case IDM_TOGGLE_UNIT:
         g_config.use_fahrenheit = !g_config.use_fahrenheit;
+        save_widget_config();
         InvalidateRect(hwnd, NULL, FALSE);
         break;
 
     case IDM_TOGGLE_TOPMOST:
         g_config.always_on_top = !g_config.always_on_top;
         apply_window_zorder(hwnd);
+        save_widget_config();
         InvalidateRect(hwnd, NULL, FALSE);
         break;
 
     case IDM_REFRESH_NOW:
-        refresh_weather_data(hwnd);
+        refresh_all_weather(hwnd);
         break;
 
     case IDM_EXIT:
@@ -365,29 +451,21 @@ static void handle_menu_command(HWND hwnd, UINT cmd_id) {
     }
 }
 
-/* Render placeholder mock weather UI with GDI double buffering. */
-static void render_mock_widget(HDC hdc, const RECT *rect) {
-    int width = rect->right - rect->left;
-    int height = rect->bottom - rect->top;
+/* Render the active view via ui_widget with offscreen double buffering. */
+static void paint_widget(HWND hwnd, HDC hdc) {
+    RECT rc;
+    int width;
+    int height;
     HDC mem_dc;
     HBITMAP mem_bmp;
     HBITMAP old_bmp;
-    HBRUSH bg_brush;
-    HPEN border_pen;
-    HPEN old_pen;
-    HBRUSH old_brush;
-    HFONT font_city;
-    HFONT font_temp;
-    HFONT font_body;
-    HFONT font_small;
-    HFONT old_font;
-    RECT text_rc;
-    wchar_t wcity[64];
-    wchar_t wupdated[64];
-    wchar_t line[128];
-    const wchar_t *unit = get_temp_unit_label();
-    int i;
 
+    if (!GetClientRect(hwnd, &rc)) {
+        return;
+    }
+
+    width = rc.right - rc.left;
+    height = rc.bottom - rc.top;
     if (width <= 0 || height <= 0) {
         return;
     }
@@ -396,163 +474,15 @@ static void render_mock_widget(HDC hdc, const RECT *rect) {
     mem_bmp = CreateCompatibleBitmap(hdc, width, height);
     old_bmp = (HBITMAP)SelectObject(mem_dc, mem_bmp);
 
-    /* Draw dark translucent card background and subtle rounded border. */
-    bg_brush = CreateSolidBrush(RGB(24, 30, 44));
-    FillRect(mem_dc, rect, bg_brush);
-
-    border_pen = CreatePen(PS_SOLID, 1, RGB(70, 86, 118));
-    old_pen = (HPEN)SelectObject(mem_dc, border_pen);
-    old_brush = (HBRUSH)SelectObject(mem_dc, GetStockObject(HOLLOW_BRUSH));
-    RoundRect(mem_dc, 0, 0, width - 1, height - 1, WIDGET_CORNER_RADIUS, WIDGET_CORNER_RADIUS);
-
-    SetBkMode(mem_dc, TRANSPARENT);
-
-    font_city = CreateFontW(
-        22, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
-    );
-    font_temp = CreateFontW(
-        46, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
-    );
-    font_body = CreateFontW(
-        15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
-    );
-    font_small = CreateFontW(
-        13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
-    );
-
-    old_font = (HFONT)SelectObject(mem_dc, font_city);
-
     if (g_config.view_mode == 1) {
-        /* Temporary mock favorite-city temperature ranking view. */
-        WeatherData sorted[MAX_FAVORITE_CITIES];
-        int count = g_favorite_count;
-
-        for (i = 0; i < count; ++i) {
-            sorted[i] = g_city_list[i];
-        }
-        sort_mock_ranking(sorted, count, g_config.sort_ascending);
-
-        SetTextColor(mem_dc, RGB(240, 245, 255));
-        SetRect(&text_rc, 20, 16, width - 20, 44);
-        DrawTextW(mem_dc, L"Favorite Cities Ranking", -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        SelectObject(mem_dc, font_small);
-        SetTextColor(mem_dc, RGB(140, 175, 230));
-        SetRect(&text_rc, 20, 44, width - 20, 62);
-        DrawTextW(
-            mem_dc,
-            g_config.sort_ascending ? L"Sort: Low to High" : L"Sort: High to Low",
-            -1,
-            &text_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE
-        );
-
-        SelectObject(mem_dc, font_body);
-        SetTextColor(mem_dc, RGB(220, 230, 250));
-        for (i = 0; i < count && i < 5; ++i) {
-            utf8_to_wide(sorted[i].city, wcity, 64);
-            swprintf(
-                line,
-                128,
-                L"%d. %-14s  %.1f%s",
-                i + 1,
-                wcity,
-                format_temp_value(sorted[i].temperature),
-                unit
-            );
-            SetRect(&text_rc, 20, 76 + i * 28, width - 20, 100 + i * 28);
-            DrawTextW(mem_dc, line, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
+        ui_render_city_ranking(mem_dc, &rc, g_city_list, g_ranking_count, &g_config);
     } else {
-        /* City title */
-        utf8_to_wide(g_weather.city, wcity, 64);
-        SetTextColor(mem_dc, RGB(240, 245, 255));
-        SetRect(&text_rc, 20, 16, width - 20, 44);
-        DrawTextW(mem_dc, wcity, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        /* Status badge */
-        SelectObject(mem_dc, font_small);
-        SetTextColor(mem_dc, RGB(140, 175, 230));
-        SetRect(&text_rc, 20, 18, width - 20, 40);
-        DrawTextW(
-            mem_dc,
-            g_config.always_on_top ? L"PINNED" : L"MOCK PREVIEW",
-            -1,
-            &text_rc,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE
-        );
-
-        /* Current temperature */
-        SelectObject(mem_dc, font_temp);
-        SetTextColor(mem_dc, RGB(255, 255, 255));
-        swprintf(line, 128, L"%.1f%s", format_temp_value(g_weather.temperature), unit);
-        SetRect(&text_rc, 20, 48, width - 20, 102);
-        DrawTextW(mem_dc, line, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        /* Apparent temperature, humidity, and wind */
-        SelectObject(mem_dc, font_body);
-        SetTextColor(mem_dc, RGB(190, 205, 230));
-        swprintf(
-            line,
-            128,
-            L"Feels %.1f%s  |  Humidity %d%%  |  Wind %.1f km/h",
-            format_temp_value(g_weather.apparent_temp),
-            unit,
-            g_weather.humidity,
-            g_weather.wind_speed
-        );
-        SetRect(&text_rc, 20, 106, width - 20, 128);
-        DrawTextW(mem_dc, line, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        /* 3-day mock forecast rows */
-        SetTextColor(mem_dc, RGB(215, 225, 245));
-        for (i = 0; i < 3; ++i) {
-            wchar_t wdate[32];
-            utf8_to_wide(g_weather.forecast[i].date, wdate, 32);
-            swprintf(
-                line,
-                128,
-                L"%s    High %.0f%s / Low %.0f%s",
-                wdate,
-                format_temp_value(g_weather.forecast[i].temp_max),
-                unit,
-                format_temp_value(g_weather.forecast[i].temp_min),
-                unit
-            );
-            SetRect(&text_rc, 20, 142 + i * 24, width - 20, 164 + i * 24);
-            DrawTextW(mem_dc, line, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
+        ui_render_weather_widget(mem_dc, &rc, g_has_weather ? &g_weather : NULL, &g_config);
     }
-
-    /* Footer timestamp */
-    SelectObject(mem_dc, font_small);
-    SetTextColor(mem_dc, RGB(130, 145, 175));
-    utf8_to_wide(g_weather.updated_at, wupdated, 64);
-    swprintf(line, 128, L"Updated: %s", wupdated);
-    SetRect(&text_rc, 20, height - 30, width - 20, height - 12);
-    DrawTextW(mem_dc, line, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
 
-    SelectObject(mem_dc, old_font);
-    SelectObject(mem_dc, old_pen);
-    SelectObject(mem_dc, old_brush);
     SelectObject(mem_dc, old_bmp);
-
-    DeleteObject(font_city);
-    DeleteObject(font_temp);
-    DeleteObject(font_body);
-    DeleteObject(font_small);
-    DeleteObject(border_pen);
-    DeleteObject(bg_brush);
     DeleteObject(mem_bmp);
     DeleteDC(mem_dc);
 }
@@ -563,8 +493,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_CREATE:
         SetLayeredWindowAttributes(hwnd, 0, WIDGET_ALPHA, LWA_ALPHA);
         apply_rounded_region(hwnd);
-        update_timestamp_now(&g_weather);
         SetTimer(hwnd, REFRESH_TIMER_ID, REFRESH_INTERVAL_MS, NULL);
+        PostMessageW(hwnd, WM_APP_INITIAL_REFRESH, 0, 0);
+        return 0;
+
+    case WM_APP_INITIAL_REFRESH:
+        refresh_all_weather(hwnd);
         return 0;
 
     case WM_NCHITTEST: {
@@ -598,11 +532,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_EXITSIZEMOVE:
         sync_window_position(hwnd);
+        save_widget_config();
         return 0;
 
     case WM_TIMER:
         if (wParam == REFRESH_TIMER_ID) {
-            refresh_weather_data(hwnd);
+            refresh_all_weather(hwnd);
             return 0;
         }
         break;
@@ -617,10 +552,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        RECT rc;
         HDC hdc = BeginPaint(hwnd, &ps);
-        GetClientRect(hwnd, &rc);
-        render_mock_widget(hdc, &rc);
+        paint_widget(hwnd, hdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -634,6 +567,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_DESTROY:
         sync_window_position(hwnd);
+        save_widget_config();
         KillTimer(hwnd, REFRESH_TIMER_ID);
         PostQuitMessage(0);
         return 0;
@@ -660,7 +594,8 @@ int WINAPI WinMain(
     (void)hPrevInstance;
     (void)lpCmdLine;
 
-    init_mock_data();
+    init_data_paths();
+    load_initial_state();
 
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
