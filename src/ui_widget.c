@@ -13,6 +13,8 @@ typedef struct ThemeColors {
     COLORREF text_primary;
     COLORREF text_secondary;
     COLORREF border;
+    COLORREF badge_bg;
+    COLORREF badge_text;
 } ThemeColors;
 
 /*
@@ -32,6 +34,9 @@ static void utf8_to_wide(const char *src, wchar_t *dst, int dst_chars) {
 
 static ThemeColors get_theme_by_temp(double temp_c) {
     ThemeColors theme;
+
+    theme.badge_bg = RGB(214, 146, 48);
+    theme.badge_text = RGB(24, 18, 10);
 
     if (temp_c <= 10.0) {
         /* Cold blue theme */
@@ -117,20 +122,18 @@ static const wchar_t *temp_unit_symbol(const WidgetConfig *cfg) {
     return L"\u00B0C";
 }
 
-void ui_render_weather_widget(HDC hdc, const RECT *rect, const WeatherData *data, const WidgetConfig *cfg) {
+static void render_weather_widget_impl(HDC hdc, const RECT *rect, const WeatherData *data, const WidgetConfig *cfg) {
     ThemeColors theme;
     HFONT font_city;
     HFONT font_temp;
     HFONT font_body;
     HFONT font_small;
+    HFONT font_badge;
     HGDIOBJ old_font;
     RECT area;
     int width;
     int pad = 16;
-
-    if (hdc == NULL || rect == NULL) {
-        return;
-    }
+    int city_right;
 
     width = rect->right - rect->left;
     if (width <= 0 || rect->bottom - rect->top <= 0) {
@@ -145,6 +148,7 @@ void ui_render_weather_widget(HDC hdc, const RECT *rect, const WeatherData *data
     font_temp = create_ui_font(-48, FW_BOLD);
     font_body = create_ui_font(-14, FW_NORMAL);
     font_small = create_ui_font(-12, FW_NORMAL);
+    font_badge = create_ui_font(-11, FW_BOLD);
     old_font = SelectObject(hdc, font_body);
 
     if (data == NULL) {
@@ -155,11 +159,23 @@ void ui_render_weather_widget(HDC hdc, const RECT *rect, const WeatherData *data
         goto cleanup;
     }
 
+    /* Reserve top-right space when showing the Offline Cache badge. */
+    city_right = rect->right - pad;
+    if (data->is_offline_cache) {
+        RECT badge_rect;
+        SetRect(&badge_rect, rect->right - pad - 92, rect->top + pad + 4, rect->right - pad, rect->top + pad + 26);
+        draw_rounded_card(hdc, &badge_rect, 10, theme.badge_bg, theme.badge_bg);
+        SetTextColor(hdc, theme.badge_text);
+        SelectObject(hdc, font_badge);
+        DrawTextW(hdc, L"Offline Cache", -1, &badge_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        city_right = badge_rect.left - 8;
+    }
+
     /* City name header */
     {
         wchar_t city_w[128];
         utf8_to_wide(data->city[0] != '\0' ? data->city : "Unknown", city_w, 128);
-        SetRect(&area, rect->left + pad, rect->top + pad, rect->right - pad, rect->top + pad + 30);
+        SetRect(&area, rect->left + pad, rect->top + pad, city_right, rect->top + pad + 30);
         SetTextColor(hdc, theme.text_primary);
         SelectObject(hdc, font_city);
         DrawTextW(hdc, city_w, -1, &area, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -286,9 +302,10 @@ cleanup:
     DeleteObject(font_temp);
     DeleteObject(font_body);
     DeleteObject(font_small);
+    DeleteObject(font_badge);
 }
 
-void ui_render_city_ranking(HDC hdc, const RECT *rect, const WeatherData *list, int count, const WidgetConfig *cfg) {
+static void render_city_ranking_impl(HDC hdc, const RECT *rect, const WeatherData *list, int count, const WidgetConfig *cfg) {
     ThemeColors theme;
     HFONT font_title;
     HFONT font_row;
@@ -303,10 +320,6 @@ void ui_render_city_ranking(HDC hdc, const RECT *rect, const WeatherData *list, 
     int row_height = 38;
     int row_gap = 6;
     RECT area;
-
-    if (hdc == NULL || rect == NULL) {
-        return;
-    }
 
     if (rect->right - rect->left <= 0 || rect->bottom - rect->top <= 0) {
         return;
@@ -405,4 +418,88 @@ cleanup:
     DeleteObject(font_title);
     DeleteObject(font_row);
     DeleteObject(font_small);
+}
+
+void ui_render_weather_widget(HDC hdc, const RECT *rect, const WeatherData *data, const WidgetConfig *cfg) {
+    int width;
+    int height;
+    HDC mem_dc;
+    HBITMAP mem_bmp;
+    HGDIOBJ old_bmp;
+    RECT local_rect;
+
+    if (hdc == NULL || rect == NULL) {
+        return;
+    }
+
+    width = rect->right - rect->left;
+    height = rect->bottom - rect->top;
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    /* Double-buffer onto an off-screen memory DC to eliminate flicker. */
+    mem_dc = CreateCompatibleDC(hdc);
+    mem_bmp = CreateCompatibleBitmap(hdc, width, height);
+    if (mem_dc == NULL || mem_bmp == NULL) {
+        if (mem_bmp != NULL) {
+            DeleteObject(mem_bmp);
+        }
+        if (mem_dc != NULL) {
+            DeleteDC(mem_dc);
+        }
+        render_weather_widget_impl(hdc, rect, data, cfg);
+        return;
+    }
+
+    old_bmp = SelectObject(mem_dc, mem_bmp);
+    SetRect(&local_rect, 0, 0, width, height);
+    render_weather_widget_impl(mem_dc, &local_rect, data, cfg);
+    BitBlt(hdc, rect->left, rect->top, width, height, mem_dc, 0, 0, SRCCOPY);
+
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(mem_bmp);
+    DeleteDC(mem_dc);
+}
+
+void ui_render_city_ranking(HDC hdc, const RECT *rect, const WeatherData *list, int count, const WidgetConfig *cfg) {
+    int width;
+    int height;
+    HDC mem_dc;
+    HBITMAP mem_bmp;
+    HGDIOBJ old_bmp;
+    RECT local_rect;
+
+    if (hdc == NULL || rect == NULL) {
+        return;
+    }
+
+    width = rect->right - rect->left;
+    height = rect->bottom - rect->top;
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    /* Double-buffer onto an off-screen memory DC to eliminate flicker. */
+    mem_dc = CreateCompatibleDC(hdc);
+    mem_bmp = CreateCompatibleBitmap(hdc, width, height);
+    if (mem_dc == NULL || mem_bmp == NULL) {
+        if (mem_bmp != NULL) {
+            DeleteObject(mem_bmp);
+        }
+        if (mem_dc != NULL) {
+            DeleteDC(mem_dc);
+        }
+        render_city_ranking_impl(hdc, rect, list, count, cfg);
+        return;
+    }
+
+    old_bmp = SelectObject(mem_dc, mem_bmp);
+    SetRect(&local_rect, 0, 0, width, height);
+    render_city_ranking_impl(mem_dc, &local_rect, list, count, cfg);
+    BitBlt(hdc, rect->left, rect->top, width, height, mem_dc, 0, 0, SRCCOPY);
+
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(mem_bmp);
+    DeleteDC(mem_dc);
 }
