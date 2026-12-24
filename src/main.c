@@ -9,6 +9,8 @@
 #define WIDGET_HEIGHT        260
 #define WIDGET_CORNER_RADIUS 24
 #define WIDGET_ALPHA         230
+#define REFRESH_TIMER_ID     1
+#define REFRESH_INTERVAL_MS  (10 * 60 * 1000)
 
 static WeatherData g_weather;
 static WidgetConfig g_config;
@@ -63,6 +65,44 @@ static void init_mock_data(void) {
     g_weather.forecast[2].temp_max = 25.0;
     g_weather.forecast[2].temp_min = 18.0;
     g_weather.forecast[2].weather_code = 1;
+}
+
+/* Format current local time into WeatherData.updated_at. */
+static void update_timestamp_now(WeatherData *data) {
+    SYSTEMTIME st;
+
+    if (!data) {
+        return;
+    }
+
+    GetLocalTime(&st);
+    snprintf(
+        data->updated_at,
+        sizeof(data->updated_at),
+        "%04u-%02u-%02u %02u:%02u:%02u",
+        (unsigned)st.wYear,
+        (unsigned)st.wMonth,
+        (unsigned)st.wDay,
+        (unsigned)st.wHour,
+        (unsigned)st.wMinute,
+        (unsigned)st.wSecond
+    );
+}
+
+/* Refresh weather data (mock timestamp refresh in Phase 2) and redraw widget. */
+static void refresh_weather_data(HWND hwnd) {
+    update_timestamp_now(&g_weather);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* Sync tracked widget position in g_config after window movement. */
+static void sync_window_position(HWND hwnd) {
+    RECT rc;
+
+    if (GetWindowRect(hwnd, &rc)) {
+        g_config.pos_x = rc.left;
+        g_config.pos_y = rc.top;
+    }
 }
 
 /* Apply a rounded rectangle clip region to the widget window. */
@@ -236,7 +276,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_CREATE:
         SetLayeredWindowAttributes(hwnd, 0, WIDGET_ALPHA, LWA_ALPHA);
         apply_rounded_region(hwnd);
+        update_timestamp_now(&g_weather);
+        SetTimer(hwnd, REFRESH_TIMER_ID, REFRESH_INTERVAL_MS, NULL);
         return 0;
+
+    case WM_NCHITTEST: {
+        /* Treat the entire client area as a draggable title bar. */
+        LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (hit == HTCLIENT) {
+            return HTCAPTION;
+        }
+        return hit;
+    }
+
+    case WM_EXITSIZEMOVE:
+        sync_window_position(hwnd);
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == REFRESH_TIMER_ID) {
+            refresh_weather_data(hwnd);
+            return 0;
+        }
+        break;
 
     case WM_SIZE:
         apply_rounded_region(hwnd);
@@ -264,6 +326,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_DESTROY:
+        sync_window_position(hwnd);
+        KillTimer(hwnd, REFRESH_TIMER_ID);
         PostQuitMessage(0);
         return 0;
 
