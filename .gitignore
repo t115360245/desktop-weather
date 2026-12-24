@@ -1,0 +1,27 @@
+# Visual Studio temporary and build files
+.vs/
+x64/
+Win32/
+Debug/
+Release/
+*.user
+*.suo
+*.sln.docstates
+*.VC.db
+*.VC.opendb
+*.db
+*.opendb
+*.ipch
+*.pch
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.log
+*.lastbuildstate
+*.exe
+
+# Runtime generated data files
+data/config.txt
+data/cache.txt
