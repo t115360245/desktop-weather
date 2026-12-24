@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "weather_types.h"
@@ -19,6 +20,7 @@
 #define REFRESH_TIMER_ID         1
 #define REFRESH_INTERVAL_MS      (10 * 60 * 1000)
 #define WM_APP_INITIAL_REFRESH   (WM_APP + 1)
+#define WM_APP_REFRESH_DONE      (WM_APP + 2)
 
 #define MAX_FAVORITE_CITIES      16
 #define IDM_CITY_BASE            1000
@@ -30,6 +32,23 @@
 #define IDM_REFRESH_NOW          2006
 #define IDM_EXIT                 2007
 
+typedef struct RefreshRequest {
+    HWND hwnd;
+    char cities[MAX_FAVORITE_CITIES][64];
+    int favorite_count;
+    char current_city[64];
+    int sort_ascending;
+    char cache_path[MAX_PATH];
+} RefreshRequest;
+
+typedef struct RefreshResult {
+    WeatherData weather;
+    int has_weather;
+    WeatherData city_list[MAX_FAVORITE_CITIES];
+    int ranking_count;
+    int online_ok;
+} RefreshResult;
+
 static WeatherData g_weather;
 static int g_has_weather = 0;
 
@@ -40,6 +59,9 @@ static char g_favorite_cities[MAX_FAVORITE_CITIES][64];
 static int g_favorite_count = 0;
 
 static WidgetConfig g_config;
+
+static volatile LONG g_is_refreshing = 0;
+static volatile LONG g_shutting_down = 0;
 
 static char g_data_dir[MAX_PATH] = "data";
 static char g_favorites_path[MAX_PATH] = "data\\favorites.txt";
@@ -151,73 +173,179 @@ static void load_initial_state(void) {
 }
 
 /*
- * Fetch weather for all favorite cities to build the ranking list and update
- * the active city. If the first request fails (e.g. offline), stop subsequent
- * requests immediately, clear the ranking count to 0, and load offline cache.
+ * Background worker thread that fetches weather for favorite cities without
+ * blocking the Win32 UI message loop. Stops immediately if the first request
+ * fails (e.g. offline), sets ranking_count to 0, and loads offline cache.
  */
-static void refresh_all_weather(HWND hwnd) {
+static DWORD WINAPI refresh_worker_thread(LPVOID param) {
+    RefreshRequest *req = (RefreshRequest *)param;
+    RefreshResult *res;
+    WeatherData fetched;
     int i;
     int found_current = 0;
-    WeatherData fetched;
+    int aborted_offline = 0;
 
-    g_ranking_count = 0;
+    if (!req) {
+        InterlockedExchange(&g_is_refreshing, 0);
+        return 0;
+    }
 
-    for (i = 0; i < g_favorite_count; ++i) {
+    res = (RefreshResult *)calloc(1, sizeof(RefreshResult));
+    if (!res) {
+        free(req);
+        InterlockedExchange(&g_is_refreshing, 0);
+        return 0;
+    }
+
+    for (i = 0; i < req->favorite_count; ++i) {
+        if (InterlockedCompareExchange(&g_shutting_down, 0, 0) != 0) {
+            break;
+        }
+
         memset(&fetched, 0, sizeof(fetched));
-        if (api_fetch_weather(g_favorite_cities[i], &fetched) != 0) {
+        if (api_fetch_weather(req->cities[i], &fetched) != 0) {
             if (i == 0) {
-                g_ranking_count = 0;
-                if (storage_load_cache(g_cache_path, &g_weather) == 0) {
-                    g_has_weather = 1;
-                } else if (g_has_weather) {
-                    g_weather.is_offline_cache = 1;
+                aborted_offline = 1;
+                res->ranking_count = 0;
+                res->online_ok = 0;
+                if (storage_load_cache(req->cache_path, &res->weather) == 0) {
+                    res->has_weather = 1;
                 }
-                InvalidateRect(hwnd, NULL, FALSE);
-                return;
+                break;
             }
             continue;
         }
 
-        g_city_list[g_ranking_count++] = fetched;
-        if (strcmp(fetched.city, g_config.current_city) == 0) {
-            g_weather = fetched;
-            g_has_weather = 1;
+        res->online_ok = 1;
+        res->city_list[res->ranking_count++] = fetched;
+        if (strcmp(fetched.city, req->current_city) == 0) {
+            res->weather = fetched;
+            res->has_weather = 1;
             found_current = 1;
         }
+    }
+
+    if (!aborted_offline && InterlockedCompareExchange(&g_shutting_down, 0, 0) == 0) {
+        if (res->ranking_count > 0) {
+            stats_sort_by_temp(res->city_list, res->ranking_count, req->sort_ascending);
+        }
+
+        if (!found_current) {
+            memset(&fetched, 0, sizeof(fetched));
+            if (req->current_city[0] != '\0' &&
+                api_fetch_weather(req->current_city, &fetched) == 0) {
+                res->online_ok = 1;
+                res->weather = fetched;
+                res->has_weather = 1;
+                found_current = 1;
+            } else if (res->ranking_count > 0) {
+                res->weather = res->city_list[0];
+                res->has_weather = 1;
+                found_current = 1;
+            } else if (storage_load_cache(req->cache_path, &res->weather) == 0) {
+                res->has_weather = 1;
+            }
+        }
+    }
+
+    if (InterlockedCompareExchange(&g_shutting_down, 0, 0) != 0 ||
+        !IsWindow(req->hwnd) ||
+        !PostMessageW(req->hwnd, WM_APP_REFRESH_DONE, 0, (LPARAM)res)) {
+        free(res);
+        InterlockedExchange(&g_is_refreshing, 0);
+    }
+
+    free(req);
+    return 0;
+}
+
+/* Kick off an asynchronous weather refresh if one is not already in flight. */
+static void start_async_refresh(HWND hwnd) {
+    RefreshRequest *req;
+    HANDLE thread_handle;
+    int i;
+
+    if (InterlockedCompareExchange(&g_shutting_down, 0, 0) != 0) {
+        return;
+    }
+
+    if (InterlockedCompareExchange(&g_is_refreshing, 1, 0) != 0) {
+        return;
+    }
+
+    req = (RefreshRequest *)calloc(1, sizeof(RefreshRequest));
+    if (!req) {
+        InterlockedExchange(&g_is_refreshing, 0);
+        return;
+    }
+
+    req->hwnd = hwnd;
+    req->favorite_count = g_favorite_count;
+    req->sort_ascending = g_config.sort_ascending;
+    snprintf(req->current_city, sizeof(req->current_city), "%s", g_config.current_city);
+    snprintf(req->cache_path, sizeof(req->cache_path), "%s", g_cache_path);
+    for (i = 0; i < g_favorite_count && i < MAX_FAVORITE_CITIES; ++i) {
+        snprintf(req->cities[i], sizeof(req->cities[i]), "%s", g_favorite_cities[i]);
+    }
+
+    thread_handle = CreateThread(NULL, 0, refresh_worker_thread, req, 0, NULL);
+    if (thread_handle != NULL) {
+        CloseHandle(thread_handle);
+    } else {
+        free(req);
+        InterlockedExchange(&g_is_refreshing, 0);
+    }
+}
+
+/* Apply completed background refresh results safely on the UI thread. */
+static void apply_refresh_result(HWND hwnd, RefreshResult *res) {
+    int i;
+    int matched_active = 0;
+
+    InterlockedExchange(&g_is_refreshing, 0);
+
+    if (!res) {
+        return;
+    }
+
+    g_ranking_count = res->ranking_count;
+    for (i = 0; i < g_ranking_count && i < MAX_FAVORITE_CITIES; ++i) {
+        g_city_list[i] = res->city_list[i];
     }
 
     if (g_ranking_count > 0) {
         stats_sort_by_temp(g_city_list, g_ranking_count, g_config.sort_ascending);
-    }
-
-    if (!found_current) {
-        memset(&fetched, 0, sizeof(fetched));
-        if (g_config.current_city[0] != '\0' &&
-            api_fetch_weather(g_config.current_city, &fetched) == 0) {
-            g_weather = fetched;
-            g_has_weather = 1;
-            found_current = 1;
-        } else if (g_ranking_count > 0) {
-            g_weather = g_city_list[0];
-            g_has_weather = 1;
-            found_current = 1;
-        } else if (storage_load_cache(g_cache_path, &g_weather) == 0) {
-            g_has_weather = 1;
+        for (i = 0; i < g_ranking_count; ++i) {
+            if (strcmp(g_city_list[i].city, g_config.current_city) == 0) {
+                g_weather = g_city_list[i];
+                g_has_weather = 1;
+                matched_active = 1;
+                break;
+            }
         }
     }
 
-    if (found_current && g_has_weather && g_weather.is_offline_cache == 0) {
+    if (!matched_active) {
+        if (res->has_weather) {
+            g_weather = res->weather;
+            g_has_weather = 1;
+        } else if (!res->online_ok && g_has_weather) {
+            g_weather.is_offline_cache = 1;
+        }
+    }
+
+    if (res->online_ok && g_has_weather && g_weather.is_offline_cache == 0) {
         ensure_data_dir_exists();
         storage_save_cache(g_cache_path, &g_weather);
     }
 
+    free(res);
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-/* Switch active city using cached ranking entry if available, or fetch live. */
+/* Switch active city immediately from cached ranking data, or refresh asynchronously. */
 static void select_active_city(HWND hwnd, const char *city_name) {
     int i;
-    WeatherData fetched;
 
     if (!city_name || city_name[0] == '\0') {
         return;
@@ -238,20 +366,8 @@ static void select_active_city(HWND hwnd, const char *city_name) {
         }
     }
 
-    memset(&fetched, 0, sizeof(fetched));
-    if (api_fetch_weather(city_name, &fetched) == 0) {
-        g_weather = fetched;
-        g_has_weather = 1;
-        ensure_data_dir_exists();
-        storage_save_cache(g_cache_path, &g_weather);
-    } else {
-        g_ranking_count = 0;
-        if (storage_load_cache(g_cache_path, &g_weather) == 0) {
-            g_has_weather = 1;
-        }
-    }
-
     save_widget_config();
+    start_async_refresh(hwnd);
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -323,6 +439,7 @@ static void show_context_menu(HWND hwnd) {
     HMENU sort_submenu;
     POINT pt;
     int i;
+    int refreshing = (InterlockedCompareExchange(&g_is_refreshing, 0, 0) != 0);
 
     menu = CreatePopupMenu();
     if (!menu) {
@@ -373,7 +490,12 @@ static void show_context_menu(HWND hwnd) {
     );
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDM_REFRESH_NOW, L"立即更新");
+    AppendMenuW(
+        menu,
+        refreshing ? (MF_STRING | MF_GRAYED) : MF_STRING,
+        IDM_REFRESH_NOW,
+        refreshing ? L"更新中..." : L"立即更新"
+    );
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
     GetCursorPos(&pt);
@@ -441,7 +563,7 @@ static void handle_menu_command(HWND hwnd, UINT cmd_id) {
         break;
 
     case IDM_REFRESH_NOW:
-        refresh_all_weather(hwnd);
+        start_async_refresh(hwnd);
         break;
 
     case IDM_EXIT:
@@ -483,7 +605,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_APP_INITIAL_REFRESH:
-        refresh_all_weather(hwnd);
+        start_async_refresh(hwnd);
+        return 0;
+
+    case WM_APP_REFRESH_DONE:
+        apply_refresh_result(hwnd, (RefreshResult *)lParam);
         return 0;
 
     case WM_NCHITTEST: {
@@ -522,7 +648,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_TIMER:
         if (wParam == REFRESH_TIMER_ID) {
-            refresh_all_weather(hwnd);
+            start_async_refresh(hwnd);
             return 0;
         }
         break;
@@ -551,6 +677,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_DESTROY:
+        InterlockedExchange(&g_shutting_down, 1);
         sync_window_position(hwnd);
         save_widget_config();
         KillTimer(hwnd, REFRESH_TIMER_ID);
