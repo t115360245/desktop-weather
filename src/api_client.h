@@ -11,4 +11,12 @@
  */
 int api_http_get(const char *url, char **out_body, long *out_http_code);
 
+/*
+ * Queries the Open-Meteo geocoding API for the given city name and stores
+ * the resolved latitude and longitude in *lat and *lon.
+ *
+ * Returns 0 on success, non-zero on failure.
+ */
+int api_fetch_city_coords(const char *city, double *lat, double *lon);
+
 #endif /* API_CLIENT_H */

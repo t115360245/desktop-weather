@@ -1,13 +1,17 @@
 #include "api_client.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <curl/curl.h>
 
+#include "json_parser.h"
+
 #define API_CONNECT_TIMEOUT_SEC 3L
 #define API_REQUEST_TIMEOUT_SEC 5L
+#define API_URL_BUFFER_SIZE     512
 
 typedef struct MemoryBuffer {
     char *data;
@@ -100,4 +104,40 @@ int api_http_get(const char *url, char **out_body, long *out_http_code) {
     *out_body = chunk.data;
 
     return 0;
+}
+
+int api_fetch_city_coords(const char *city, double *lat, double *lon) {
+    char url[API_URL_BUFFER_SIZE];
+    int written = 0;
+    char *body = NULL;
+    long http_code = 0;
+    int rc = -1;
+
+    if (city == NULL || city[0] == '\0' || lat == NULL || lon == NULL) {
+        return -1;
+    }
+
+    written = snprintf(
+        url,
+        sizeof(url),
+        "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1",
+        city
+    );
+    if (written < 0 || (size_t)written >= sizeof(url)) {
+        return -1;
+    }
+
+    if (api_http_get(url, &body, &http_code) != 0) {
+        return -1;
+    }
+
+    if (http_code != 200 || body == NULL || body[0] == '\0') {
+        free(body);
+        return -1;
+    }
+
+    rc = parse_geocoding_json(body, lat, lon);
+    free(body);
+
+    return rc;
 }
